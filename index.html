@@ -2456,12 +2456,20 @@
       reader.readAsText(file);
     }
 
-    function resetAllData() {
+    async function resetAllData() {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch (e) {}
       state = getDefaultState();
-      saveState();
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch (e) {}
+      if (typeof window.pushStateToCloud === 'function') {
+        await window.pushStateToCloud(state);
+      }
       closeModal();
       renderCurrentTab();
-      showToast('Varsayılan 12. Sezon 16. Maç (28 Aralık 2026) verileri yüklendi!');
+      showToast('Tüm veriler sıfırlandı! 16. Maç boş sahayla açıldı.');
     }
 
     // Bind navigation buttons
