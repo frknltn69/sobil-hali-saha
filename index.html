@@ -263,7 +263,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
     import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { getFirestore, doc, onSnapshot, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     // Kendi Firebase projenle yayınlamak için buraya firebaseConfig bilgilerini yapıştırabilirsin:
     const CUSTOM_FIREBASE_CONFIG = {
@@ -283,8 +283,11 @@
     let auth = null;
     let currentUser = null;
     let stateDocRef = null;
-    let pendingCloudState = null;
-    let lastLocalWriteAt = 0;
+    let lastSeenAt = 0;          // En son işlenen bulut kaydının zamanı
+    let heldSnapshot = null;     // Yazma sürerken gelen güncelleme
+    let activePush = null;       // Süren yazma
+    let queuedPush = null;       // Sırada bekleyen yazma
+    let retryTimer = null;
 
     function setSyncStatus(mode, text) {
       const badge = document.getElementById('sync-status-badge');
@@ -335,27 +338,11 @@
           stateDocRef,
           (snap) => {
             if (snap.exists()) {
-              const cloudData = snap.data();
-              // Kendi az önce yazdığımız anlık echo'yu atla
-              if (cloudData && cloudData.writerUid === currentUser.uid && (Date.now() - (cloudData.updatedAt || 0)) < 1500) {
-                setSyncStatus('live', 'Canlı Senk.');
-                return;
-              }
-              if (cloudData && cloudData.payload) {
-                try {
-                  const parsed = JSON.parse(cloudData.payload);
-                  if (typeof window.applyCloudState === 'function') {
-                    window.applyCloudState(parsed);
-                  }
-                  setSyncStatus('live', 'Canlı Senk.');
-                } catch (err) {
-                  console.error('Bulut verisi okuma hatası:', err);
-                }
-              }
-            } else {
-              // İlk kurulumda mevcut veriyi buluta yükle
-              const initialState = pendingCloudState || (window.getCurrentState ? window.getCurrentState() : null);
-              window.pushStateToCloud(initialState);
+              if (activePush) heldSnapshot = snap.data();
+              else receiveSnapshot(snap.data());
+            } else if (!(snap.metadata && snap.metadata.fromCache)) {
+              // Sunucuda gerçekten kayıt yok: ilk kurulum
+              window.pushStateToCloud();
             }
           },
           (error) => {
@@ -364,12 +351,6 @@
             console.warn('Firestore senkronizasyon hatası:', code, error);
           }
         );
-
-        if (pendingCloudState) {
-          const queued = pendingCloudState;
-          pendingCloudState = null;
-          await window.pushStateToCloud(queued);
-        }
 
         setSyncStatus('live', 'Canlı Senk.');
         if (typeof window.showToast === 'function') {
@@ -382,26 +363,80 @@
       }
     }
 
-    window.pushStateToCloud = async function (st) {
-      if (!st) return;
-      if (!currentUser || !stateDocRef) {
-        pendingCloudState = st;
+    function receiveSnapshot(cloudData) {
+      if (!cloudData || !cloudData.payload) return;
+      // Kendi yazdığımızdan daha eski, geç ulaşmış güncellemeyi atla
+      if (cloudData.v === 2 && (cloudData.updatedAt || 0) < lastSeenAt) return;
+      try {
+        window.applyCloudState(JSON.parse(cloudData.payload));
+        lastSeenAt = cloudData.v === 2 ? (cloudData.updatedAt || 0) : 0;
+        setSyncStatus('live', 'Canlı Senk.');
+      } catch (err) {
+        console.error('Bulut verisi okuma hatası:', err);
         return;
       }
+      if (window.hasUnsyncedChanges()) window.pushStateToCloud();
+    }
+
+    // Buluttaki güncel kaydı okur, yalnızca bu cihazda değişenleri üzerine işler.
+    // Böylece aynı anda puan verenler birbirinin kaydını silmez.
+    async function writeChanges() {
+      clearTimeout(retryTimer);
+      let sent = null, written = null, at = 0;
       try {
-        lastLocalWriteAt = Date.now();
-        await setDoc(stateDocRef, {
-          payload: JSON.stringify(st),
-          writerUid: currentUser.uid,
-          updatedAt: lastLocalWriteAt
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(stateDocRef);
+          const cloudData = snap.exists() ? snap.data() : null;
+          const remote = cloudData && cloudData.payload ? JSON.parse(cloudData.payload) : null;
+          sent = window.getCloudState();
+          written = window.buildCloudState(remote);
+          if (!written) return;
+          at = Math.max(Date.now(), ((cloudData && cloudData.updatedAt) || 0) + 1);
+          tx.set(stateDocRef, { v: 2, payload: JSON.stringify(written), writerUid: currentUser.uid, updatedAt: at });
         });
+        if (written) {
+          lastSeenAt = at;
+          window.applyCloudState(written, sent);
+        }
         setSyncStatus('live', 'Canlı Senk.');
+        return true;
       } catch (e) {
         const code = e && e.code ? e.code : 'write-error';
-        setSyncStatus('error', code === 'permission-denied' ? 'Yazma İzni Yok' : 'Kayıt Hatası');
+        setSyncStatus('error', code === 'permission-denied' ? 'Yazma İzni Yok' : 'Kayıt Bekliyor');
         console.warn('Bulut kaydetme hatası:', code, e);
+        if (code !== 'permission-denied') retryTimer = setTimeout(() => window.pushStateToCloud(), 5000);
+        return false;
       }
+    }
+
+    function startPush() {
+      activePush = writeChanges().finally(() => {
+        activePush = null;
+        if (heldSnapshot && !queuedPush) {
+          const held = heldSnapshot;
+          heldSnapshot = null;
+          receiveSnapshot(held);
+        }
+      });
+      return activePush;
+    }
+
+    // Bağlantı yoksa değişiklik cihazda saklanır, bağlanınca kendiliğinden gönderilir.
+    window.pushStateToCloud = function () {
+      if (!currentUser || !stateDocRef) return Promise.resolve(false);
+      if (!activePush) return startPush();
+      if (!queuedPush) {
+        queuedPush = activePush.then(() => {
+          queuedPush = null;
+          return activePush || startPush();
+        });
+      }
+      return queuedPush;
     };
+
+    window.addEventListener('online', () => {
+      if (window.hasUnsyncedChanges()) window.pushStateToCloud();
+    });
 
     initCloudSync();
   </script>
@@ -582,6 +617,7 @@
         teams: { ...baseTeams }, // 16. Hafta tamamen boş başlar
         attendance: { ...baseAtt },
         matchGKs: {},
+        lineup: {},
         stats: {},
         votes: {}
       };
@@ -621,27 +657,119 @@
       };
     }
 
+    /*************************************************************************
+     * HAFTA SEÇİMİ: her cihazın kendi ekranına aittir, buluta yazılmaz.
+     *************************************************************************/
+    const LOCAL_KEY = 'sobil_hali_saha_v5';
+    const VIEW_KEY = 'sobil_view_match';
+    let viewMatchId = null;       // Bu ekranda seçili maç (boşsa en yeni maç)
+    let restoredLatestId = null;  // Seçim önceki açılıştan geldiyse o günkü en yeni maç
+    let cloudSeen = false;
+    try {
+      const savedView = JSON.parse(sessionStorage.getItem(VIEW_KEY) || 'null');
+      if (savedView) { viewMatchId = savedView.id; restoredLatestId = savedView.latest; }
+    } catch (e) {}
+
+    function setViewMatch(matchId) {
+      viewMatchId = matchId;
+      restoredLatestId = null;
+      bindCurrentMatch(state);
+      try {
+        sessionStorage.setItem(VIEW_KEY, JSON.stringify({ id: state.selectedMatchId, latest: state.matches[0].id }));
+      } catch (e) {}
+    }
+
+    // Seçili maçı ve oyuncuların o maçtaki takım/yoklama bilgisini tek yerden bağlar
+    function bindCurrentMatch(st) {
+      st.matches.sort((a, b) => (b.season - a.season) || (b.week - a.week));
+      st.seasons = [...new Set(st.matches.map(m => m.season))].sort((a, b) => a - b);
+      const m = st.matches.find(x => x.id === viewMatchId) || st.matches[0];
+      st.currentMatch = m;
+      st.selectedMatchId = m.id;
+      st.selectedSeason = m.season;
+      st.players.forEach(p => {
+        const team = m.teams && m.teams[p.id];
+        p.team = (team === 'lacivert' || team === 'sari') ? team : 'none';
+        p.attendance = (m.attendance && m.attendance[p.id]) || 'no';
+      });
+      return st;
+    }
+
+    /*************************************************************************
+     * BİRLEŞTİRME: yalnızca bu cihazda değişen alanlar buluttaki kayda işlenir
+     *************************************************************************/
+    function isPlainObj(x) { return !!x && typeof x === 'object' && !Array.isArray(x); }
+    function isIdList(x) { return Array.isArray(x) && x.every(i => isPlainObj(i) && i.id); }
+
+    function deepEqual(a, b) {
+      if (a === b) return true;
+      if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => deepEqual(v, b[i]));
+      if (!isPlainObj(a) || !isPlainObj(b)) return false;
+      const ka = Object.keys(a);
+      return ka.length === Object.keys(b).length && ka.every(k => k in b && deepEqual(a[k], b[k]));
+    }
+
+    function mergeChanges(base, local, remote) {
+      if (deepEqual(local, base)) return remote;
+      if (local === undefined || remote === undefined) return local;
+      if (isPlainObj(local) && isPlainObj(remote)) {
+        const b = isPlainObj(base) ? base : {};
+        const out = {};
+        new Set([...Object.keys(remote), ...Object.keys(local)]).forEach(k => {
+          const v = mergeChanges(b[k], local[k], remote[k]);
+          if (v !== undefined) out[k] = v;
+        });
+        return out;
+      }
+      if (isIdList(local) && isIdList(remote)) {
+        const byId = list => Object.fromEntries((isIdList(list) ? list : []).map(i => [i.id, i]));
+        return Object.values(mergeChanges(byId(base), byId(local), byId(remote)));
+      }
+      return local;
+    }
+
+    // Buluta giden kayıt: ekrandaki hafta seçimi ve ondan türeyen alanlar hariç
+    function toCloudState(st) {
+      const { selectedSeason, selectedMatchId, currentMatch, ...rest } = st;
+      return JSON.parse(JSON.stringify({
+        ...rest,
+        players: st.players.map(({ team, attendance, ...p }) => p)
+      }));
+    }
+
+    function normalizeCloud(raw) {
+      return toCloudState(ensureMultiWeekAndPlayersSynced(JSON.parse(JSON.stringify(raw))));
+    }
+
+    let syncBase = null; // Bulutla en son eşitlenen kayıt
+
     function loadState() {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          return ensureMultiWeekAndPlayersSynced(parsed);
+        const saved = JSON.parse(localStorage.getItem(LOCAL_KEY) || 'null');
+        if (saved && saved.data && saved.base) {
+          syncBase = saved.base;
+          return ensureMultiWeekAndPlayersSynced(saved.data);
         }
+        const old = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+        if (old) return ensureMultiWeekAndPlayersSynced(old);
       } catch (e) {
         console.error('State load error:', e);
       }
-      return getDefaultState();
+      return ensureMultiWeekAndPlayersSynced(getDefaultState());
     }
 
-    function saveState() {
+    function persistLocal() {
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        localStorage.setItem(LOCAL_KEY, JSON.stringify({ data: toCloudState(state), base: syncBase }));
       } catch (e) {
         console.error('State save error:', e);
       }
+    }
+
+    function saveState() {
+      persistLocal();
       if (typeof window.pushStateToCloud === 'function') {
-        window.pushStateToCloud(state);
+        window.pushStateToCloud();
       }
     }
 
@@ -652,35 +780,56 @@
         btn.disabled = true;
         lbl.textContent = 'Kaydediliyor...';
       }
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      } catch (e) {
-        console.error('Local save error:', e);
-      }
-      if (typeof window.pushStateToCloud === 'function') {
-        await window.pushStateToCloud(state);
-      }
+      persistLocal();
+      const sent = typeof window.pushStateToCloud === 'function' && await window.pushStateToCloud();
       if (btn && lbl) {
-        lbl.textContent = 'Kaydedildi ✓';
+        lbl.textContent = sent ? 'Kaydedildi ✓' : 'Bekliyor';
         setTimeout(() => {
           lbl.textContent = 'Kaydet';
           btn.disabled = false;
         }, 1600);
       }
-      showToast('Tüm değişiklikler kaydedildi ve buluta gönderildi!');
+      showToast(sent ? 'Tüm değişiklikler kaydedildi ve buluta gönderildi!' : 'Telefonuna kaydedildi, bağlantı gelince buluta gönderilecek.');
     }
 
-    window.getCurrentState = function () { return state; };
-    window.applyCloudState = function (parsed) {
+    window.getCloudState = function () { return toCloudState(state); };
+    window.hasUnsyncedChanges = function () { return !deepEqual(toCloudState(state), syncBase); };
+
+    // Yazılacak kaydı hazırlar; gönderilecek değişiklik yoksa null döner
+    window.buildCloudState = function (remoteRaw) {
+      if (!remoteRaw) return toCloudState(state);
+      if (!Array.isArray(remoteRaw.players)) throw new Error('Buluttaki kayıt okunamadı');
+      if (!window.hasUnsyncedChanges()) return null;
+      return mergeChanges(syncBase, toCloudState(state), normalizeCloud(remoteRaw));
+    };
+
+    window.applyCloudState = function (parsed, base) {
       if (!parsed || !Array.isArray(parsed.players)) return;
-      state = ensureMultiWeekAndPlayersSynced(parsed);
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      } catch (e) {}
+      const local = toCloudState(state);
+      const remote = normalizeCloud(parsed);
+      const merged = mergeChanges(base || syncBase, local, remote);
+      const firstSync = !cloudSeen;
+      const prevLatestId = state.matches[0].id;
+      cloudSeen = true;
+      syncBase = remote;
+      if (deepEqual(merged, local) && !firstSync) return persistLocal();
+
+      // Önceki açılıştan kalan seçim, o günden beri yeni hafta açıldıysa geçersizdir
+      if (firstSync && restoredLatestId) {
+        const newest = [...merged.matches].sort((a, b) => (b.season - a.season) || (b.week - a.week))[0];
+        if (newest && newest.id !== restoredLatestId) viewMatchId = null;
+      }
+      state = ensureMultiWeekAndPlayersSynced(JSON.parse(JSON.stringify(merged))); // syncBase ile nesne paylaşmasın
+      viewMatchId = state.selectedMatchId; // Ekran, kullanıcı değiştirmedikçe bu haftada kalır
+      persistLocal();
       renderCurrentTab();
+      if (!firstSync && state.matches[0].id !== prevLatestId && state.matches[0].id !== viewMatchId) {
+        showToast(`${state.matches[0].title} açıldı. Üst menüden geçebilirsin.`);
+      }
     };
 
     let state = loadState();
+    if (!syncBase) syncBase = toCloudState(state);
     let activeTab = 'match';
     let selectedVoterId = 'alper';
     let playerFilter = { search: '', team: 'all', position: 'all' };
@@ -814,15 +963,14 @@
 
     function ensureMultiWeekAndPlayersSynced(st) {
       if (!st || !Array.isArray(st.players)) return getDefaultState();
-      const defaults = getDefaultPlayers();
-      let changed = false;
+      if (!isPlainObj(st.deletedPlayers)) st.deletedPlayers = {};
+      const defaults = getDefaultPlayers().filter(p => !st.deletedPlayers[p.id]);
 
       // 1) Ensure all default players exist (do not force any team)
       defaults.forEach(defP => {
         const existing = st.players.find(p => p.id === defP.id || (p.name.toLowerCase() === defP.name.toLowerCase() && String(p.number) === String(defP.number)));
         if (!existing) {
           st.players.push({ ...defP, team: 'none' });
-          changed = true;
         }
       });
 
@@ -831,7 +979,6 @@
         if (p.id === 'memin' && p.position === 'Kaleci') {
           p.position = 'Orta Saha';
           p.stats = { finishing: 76, agility: 78, vision: 75, composure: 79, defense: 74 };
-          changed = true;
         }
         if (isGoalkeeperPlayer(p)) {
           const gkDef = getDefaultGKStats();
@@ -839,7 +986,6 @@
           Object.keys(gkDef).forEach(k => {
             if (typeof p.stats[k] !== 'number') {
               p.stats[k] = gkDef[k];
-              changed = true;
             }
           });
         } else {
@@ -847,12 +993,10 @@
           if (!p.stats) p.stats = {};
           if (typeof p.stats.goalkeeping !== 'undefined') {
             delete p.stats.goalkeeping;
-            changed = true;
           }
           Object.keys(outDef).forEach(k => {
             if (typeof p.stats[k] !== 'number') {
               p.stats[k] = outDef[k];
-              changed = true;
             }
           });
         }
@@ -862,15 +1006,6 @@
       if (!Array.isArray(st.matches) || st.matches.length === 0) {
         const def = getDefaultState();
         st.matches = def.matches;
-        st.seasons = [12];
-        st.selectedSeason = 12;
-        st.selectedMatchId = def.selectedMatchId;
-        changed = true;
-      }
-
-      if (!Array.isArray(st.seasons) || st.seasons.length === 0) {
-        st.seasons = [...new Set(st.matches.map(m => m.season || 12))].sort((a, b) => a - b);
-        changed = true;
       }
 
       // 3) Ensure every match has required objects (NEVER auto-assign missing players to a team)
@@ -883,58 +1018,21 @@
         if (!match.matchGKs) match.matchGKs = {};
         if (!match.stats) match.stats = {};
         if (!match.votes) match.votes = {};
+        if (!match.lineup) match.lineup = {}; // Saha dizilişi bu haftaya özeldir
       });
 
-      // 4) Sort matches newest first and bind selectedSeason / currentMatch
-      st.matches.sort((a, b) => (b.season - a.season) || (b.week - a.week));
-      if (!st.selectedSeason || !st.seasons.includes(Number(st.selectedSeason))) {
-        st.selectedSeason = st.matches[0].season || 12;
-        changed = true;
-      }
-      const seasonMatches = st.matches.filter(m => m.season === Number(st.selectedSeason));
-      if (!st.selectedMatchId || !seasonMatches.find(m => m.id === st.selectedMatchId)) {
-        st.selectedMatchId = (seasonMatches[0] || st.matches[0]).id;
-        changed = true;
-      }
-      st.currentMatch = st.matches.find(m => m.id === st.selectedMatchId);
-
-      // Sync player.team/attendance strictly from active match (default: 'none' / 'no')
-      st.players.forEach(p => {
-        if (st.currentMatch.teams && typeof st.currentMatch.teams[p.id] === 'string') {
-          p.team = st.currentMatch.teams[p.id];
-        } else {
-          p.team = 'none';
-        }
-        if (st.currentMatch.attendance && st.currentMatch.attendance[p.id]) {
-          p.attendance = st.currentMatch.attendance[p.id];
-        } else {
-          p.attendance = 'no';
-        }
-      });
-
-      if (changed) {
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(st)); } catch (e) {}
-      }
-      return st;
+      // 4) Seçili haftayı ve oyuncuların o haftaki takımını bağla
+      return bindCurrentMatch(st);
     }
+
     function selectSeason(seasonNum) {
       const sNum = Number(seasonNum);
       if (!state.seasons.includes(sNum)) return;
-      state.selectedSeason = sNum;
-      const seasonMatches = state.matches
+      const newest = state.matches
         .filter(m => m.season === sNum)
-        .sort((a, b) => b.week - a.week);
-      if (seasonMatches.length) {
-        state.selectedMatchId = seasonMatches[0].id;
-        state.currentMatch = seasonMatches[0];
-        state.players.forEach(p => {
-          p.team = (state.currentMatch.teams && typeof state.currentMatch.teams[p.id] === 'string')
-            ? state.currentMatch.teams[p.id]
-            : 'none';
-          p.attendance = (state.currentMatch.attendance && state.currentMatch.attendance[p.id]) || 'no';
-        });
-      }
-      saveState();
+        .sort((a, b) => b.week - a.week)[0];
+      resetLineupEdit();
+      setViewMatch(newest.id);
       renderCurrentTab();
       showToast(`${sNum}. Sezon seçildi!`);
     }
@@ -988,18 +1086,14 @@
         teams: teamsCopy,
         attendance: attCopy,
         matchGKs: {},
+        lineup: {},
         stats: {},
         votes: {}
       };
 
-      if (!state.seasons.includes(nextSeason)) {
-        state.seasons.push(nextSeason);
-        state.seasons.sort((a, b) => a - b);
-      }
       state.matches.unshift(newMatch);
-      state.selectedSeason = nextSeason;
-      state.selectedMatchId = newMatch.id;
-      state.currentMatch = newMatch;
+      resetLineupEdit();
+      setViewMatch(newMatch.id);
       saveState();
       closeModal();
       renderCurrentTab();
@@ -1009,16 +1103,8 @@
     function selectMatch(matchId) {
       const target = state.matches.find(m => m.id === matchId);
       if (!target) return;
-      state.selectedSeason = target.season;
-      state.selectedMatchId = target.id;
-      state.currentMatch = target;
-      state.players.forEach(p => {
-        p.team = (target.teams && typeof target.teams[p.id] === 'string')
-          ? target.teams[p.id]
-          : 'none';
-        p.attendance = (target.attendance && target.attendance[p.id]) || 'no';
-      });
-      saveState();
+      resetLineupEdit();
+      setViewMatch(target.id);
       renderCurrentTab();
       showToast(`${target.title} seçildi!`);
     }
@@ -1053,13 +1139,14 @@
         teams: teamsCopy,
         attendance: attCopy,
         matchGKs: {},
+        lineup: {},
         stats: {},
         votes: {}
       };
 
       state.matches.unshift(newMatch);
-      state.selectedMatchId = newMatch.id;
-      state.currentMatch = newMatch;
+      resetLineupEdit();
+      setViewMatch(newMatch.id);
       saveState();
       renderCurrentTab();
       showToast(`${newMatch.title} oluşturuldu! Önceki haftalara üst menüden dönebilirsin.`);
@@ -1157,18 +1244,33 @@
       return state.currentMatch.stats[playerId];
     }
 
-    function getPlayerAvgRating(playerId) {
-      const allVotes = state.currentMatch.votes || {};
+    // Puanlar bu kadar kişi oy vermeden gösterilmez ki ilk oylar diğerlerini etkilemesin
+    const MIN_VOTERS = 5;
+
+    function getMatchAvgRating(match, playerId) {
       let sum = 0, count = 0;
-      for (const voterId in allVotes) {
-        const val = allVotes[voterId][playerId];
-        if (typeof val === 'number' && val >= 1 && val <= 10) {
-          sum += val;
-          count++;
-        }
-      }
+      Object.values(match.votes || {}).forEach(given => {
+        const val = given && given[playerId];
+        if (typeof val === 'number' && val >= 1 && val <= 10) { sum += val; count++; }
+      });
       return { avg: count ? +(sum / count).toFixed(2) : 0, count };
     }
+
+    function getPlayerAvgRating(playerId) { return getMatchAvgRating(state.currentMatch, playerId); }
+
+    function getVoterCount(match) {
+      return Object.values(match.votes || {}).filter(given => Object.keys(given || {}).length > 0).length;
+    }
+
+    // Yeterli oy varsa ya da sonraki hafta açıldıysa (oylama fiilen bittiyse) puanlar görünür
+    function areRatingsOpen(match) {
+      const voters = getVoterCount(match);
+      if (!voters) return false;
+      return voters >= MIN_VOTERS || state.matches.some(x =>
+        x.season > match.season || (x.season === match.season && x.week > match.week));
+    }
+
+    function isVotingHidden(match) { return getVoterCount(match) > 0 && !areRatingsOpen(match); }
 
     // Transparent MVP formula: Average Rating + (Goals * 0.5) + (Assists * 0.3)
     function getPlayerMVPScore(playerId) {
@@ -1186,6 +1288,7 @@
     }
 
     function calculateMVP() {
+      if (isVotingHidden(state.currentMatch)) return null;
       let best = null;
       state.players.forEach(p => {
         if (p.team !== 'lacivert' && p.team !== 'sari') return;
@@ -1252,21 +1355,195 @@
     /*************************************************************************
      * 3. TAB 1: MATCH & VISUAL PITCH
      *************************************************************************/
+    // Kalecisi işaretlenmemiş eski haftalarda kaleye geçenler (maç listelerinde ilk sırada yazılanlar).
+    // Yalnızca gösterim içindir; yönetici KL düğmesiyle değiştirebilir.
+    const PAST_WEEK_GKS = {
+      's12-m1': 'halis', 's12-m2': 'halis', 's12-m6': 'halis', 's12-m10': 'halis',
+      's12-m13': 'memin', 's12-m15': 'memin'
+    };
+
+    // Her takımda tek kaleci: önce bu maç için seçilen, sonra mevkisi Kaleci olan
+    function getTeamGKId(team) {
+      const m = state.currentMatch;
+      const mGKs = m.matchGKs || {};
+      const squad = state.players.filter(p => p.team === team);
+      const gk = squad.find(p => mGKs[p.id] === true)
+        || squad.find(p => mGKs[p.id] !== false && isGoalkeeperPlayer(p))
+        || squad.find(p => mGKs[p.id] !== false && PAST_WEEK_GKS[m.id] === p.id);
+      return gk ? gk.id : null;
+    }
+
     function isPlayingGKThisMatch(p) {
+      if (p.team === 'lacivert' || p.team === 'sari') return getTeamGKId(p.team) === p.id;
       const mGKs = state.currentMatch.matchGKs || {};
       if (typeof mGKs[p.id] === 'boolean') return mGKs[p.id];
       return isGoalkeeperPlayer(p);
     }
 
+    function setMatchGK(p, makeGK) {
+      const m = state.currentMatch;
+      if (makeGK && p.team !== 'none') {
+        state.players.forEach(x => {
+          if (x.id !== p.id && x.team === p.team && m.matchGKs[x.id] === true) m.matchGKs[x.id] = false;
+        });
+      }
+      m.matchGKs[p.id] = makeGK;
+      delete m.lineup[p.id];
+    }
+
     function toggleMatchGK(playerId) {
-      if (!state.currentMatch.matchGKs) state.currentMatch.matchGKs = {};
       const p = state.players.find(x => x.id === playerId);
       if (!p) return;
       const nextVal = !isPlayingGKThisMatch(p);
-      state.currentMatch.matchGKs[playerId] = nextVal;
+      setMatchGK(p, nextVal);
       saveState();
       renderCurrentTab();
       showToast(nextVal ? `${p.name} bu maçta Kaleci (KL) olarak atandı!` : `${p.name} normal mevkiye döndü.`);
+    }
+
+    // Kaleci hariç oyuncu sayısına göre [defans, orta saha, forvet]
+    const FORMATIONS = {
+      1: [1, 0, 0], 2: [1, 1, 0], 3: [1, 1, 1], 4: [2, 1, 1], 5: [2, 2, 1], 6: [3, 2, 1],
+      7: [3, 3, 1], 8: [3, 3, 2], 9: [4, 3, 2], 10: [4, 4, 2]
+    };
+    const DEF_LABELS = {
+      1: ['Stoper'], 2: ['Stoper', 'Stoper'],
+      3: ['Sol Bek', 'Stoper', 'Sağ Bek'], 4: ['Sol Bek', 'Stoper', 'Stoper', 'Sağ Bek']
+    };
+
+    function getFormation(outfieldCount) {
+      return FORMATIONS[outfieldCount] || (outfieldCount > 10 ? [4, outfieldCount - 6, 2] : [0, 0, 0]);
+    }
+
+    // Yerler takımın kendi solundan sağına sıralanır
+    function getSlots(formation) {
+      const slots = [];
+      ['def', 'mid', 'fwd'].forEach((line, row) => {
+        const n = formation[row];
+        for (let i = 0; i < n; i++) {
+          slots.push({
+            key: `${line}-${i}`, line, row,
+            side: n === 1 ? 0 : (i / (n - 1)) * 2 - 1, // -1 sol, 0 orta, 1 sağ
+            label: line === 'def' ? DEF_LABELS[n][i] : line === 'mid' ? 'Orta Saha' : 'Forvet'
+          });
+        }
+      });
+      return slots;
+    }
+
+    // Oyuncunun bu yere uygunluğu (küçük = daha uygun)
+    function slotCost(p, slot) {
+      const row = p.position === 'Forvet' ? 2 : ['Stoper', 'Sol Bek', 'Sağ Bek'].includes(p.position) ? 0 : 1;
+      const stats = p.stats || {};
+      let cost = 10 * (row - slot.row) ** 2;
+      if (slot.row === 0) {
+        const side = p.position === 'Sol Bek' ? -1 : p.position === 'Sağ Bek' ? 1 : 0;
+        cost += (row === 0 ? 3 : 1) * Math.abs(side - slot.side) + (100 - (stats.defense ?? 75)) * 0.05;
+      }
+      if (slot.row === 2) cost += (100 - (stats.finishing ?? 75)) * 0.05;
+      return cost;
+    }
+
+    // Bu haftanın dizilişi: kayıtlı yerler korunur, kalanlar mevkiye en uygun yere dağıtılır
+    function getTeamLayout(team) {
+      const squad = state.players.filter(p => p.team === team);
+      const gkId = getTeamGKId(team);
+      const gk = squad.find(p => p.id === gkId) || null;
+      const outfield = squad.filter(p => p.id !== gkId);
+      const formation = getFormation(outfield.length);
+      const slots = getSlots(formation);
+      const saved = state.currentMatch.lineup || {};
+
+      const rest = [];
+      outfield.forEach(p => {
+        const slot = slots.find(x => x.key === saved[p.id] && !x.player);
+        if (slot) slot.player = p; else rest.push(p);
+      });
+      const open = slots.filter(x => !x.player);
+      if (rest.length <= 12) {
+        // En düşük toplam maliyetli eşleşme
+        let best = new Map([[0, { cost: 0, picks: [] }]]);
+        rest.forEach(p => {
+          const next = new Map();
+          best.forEach((node, mask) => open.forEach((slot, i) => {
+            if (mask & (1 << i)) return;
+            const key = mask | (1 << i);
+            const cost = node.cost + slotCost(p, slot);
+            if (!next.has(key) || cost < next.get(key).cost) next.set(key, { cost, picks: [...node.picks, i] });
+          }));
+          best = next;
+        });
+        const full = [...best.values()][0];
+        rest.forEach((p, i) => { open[full.picks[i]].player = p; });
+      } else {
+        rest.forEach((p, i) => { open[i].player = p; });
+      }
+      return { gk, slots, formation: outfield.length ? formation.filter((n, i) => n || i < 2).join('-') : '' };
+    }
+
+    /* --- Diziliş düzenleme (yalnızca yönetici, yalnızca seçili hafta) --- */
+    let lineupEdit = false;
+    let lineupPick = null;
+
+    function resetLineupEdit() { lineupEdit = false; lineupPick = null; }
+
+    function toggleLineupEdit() {
+      lineupEdit = !lineupEdit;
+      lineupPick = null;
+      renderCurrentTab();
+    }
+
+    function onPitchTap(playerId) {
+      if (!(isAdmin && lineupEdit)) return openPlayerModal(playerId);
+      const a = state.players.find(p => p.id === lineupPick);
+      const b = state.players.find(p => p.id === playerId);
+      if (!b) return;
+      if (!a || a.id === b.id || a.team !== b.team) {
+        lineupPick = a && a.id === b.id ? null : b.id;
+        return renderCurrentTab();
+      }
+      swapOnPitch(a, b);
+    }
+
+    function swapOnPitch(a, b) {
+      const m = state.currentMatch;
+      const { gk, slots } = getTeamLayout(a.team);
+      const keyOf = {};
+      slots.forEach(x => { keyOf[x.player.id] = x.key; });
+      // Takımın görünen dizilişini sabitle ki diğer oyuncular kaymasın
+      Object.keys(keyOf).forEach(id => { m.lineup[id] = keyOf[id]; });
+      if (gk && (gk.id === a.id || gk.id === b.id)) {
+        const other = gk.id === a.id ? b : a;
+        setMatchGK(gk, false);
+        setMatchGK(other, true);
+        m.lineup[gk.id] = keyOf[other.id];
+      } else {
+        m.lineup[a.id] = keyOf[b.id];
+        m.lineup[b.id] = keyOf[a.id];
+      }
+      lineupPick = null;
+      saveState();
+      renderCurrentTab();
+      showToast(`${a.name} ve ${b.name} yer değiştirdi.`);
+    }
+
+    function onEmptyGoalTap(team) {
+      const p = state.players.find(x => x.id === lineupPick);
+      if (!(isAdmin && lineupEdit)) return;
+      if (!p || p.team !== team) return showToast('Önce kaleye geçecek oyuncuya dokun.');
+      setMatchGK(p, true);
+      lineupPick = null;
+      saveState();
+      renderCurrentTab();
+    }
+
+    // Maç puanı rozeti rengi
+    function ratingStyle(value) {
+      const avg = +value.toFixed(1); // Renk, ekranda yazan sayıya göre
+      if (avg >= 8) return 'background:#16a34a;color:#fff';
+      if (avg >= 6.5) return 'background:#a3e635;color:#0f172a';
+      if (avg >= 5) return 'background:#fbbf24;color:#0f172a';
+      return 'background:#dc2626;color:#fff';
     }
 
     function renderPitchPlayers(players, team) {
@@ -1280,28 +1557,39 @@
       const textColor = isLac ? '#ffffff' : '#0f172a';
       const badgeRing = isLac ? 'border-blue-400/50' : 'border-yellow-300/60';
 
-      const buildCard = (p) => {
-        const isGKNow = isPlayingGKThisMatch(p);
+      const layout = getTeamLayout(team);
+      const mvp = calculateMVP();
+      const ratingsOpen = areRatingsOpen(state.currentMatch);
+      const editing = isAdmin && lineupEdit;
+
+      // view: aynı forma iki görünümde çizildiği için renk tanımlarının kimliği ayrı olmalı
+      const buildCard = (p, label, view) => {
+        const isGKNow = !!layout.gk && layout.gk.id === p.id;
+        const rating = getPlayerAvgRating(p.id);
+        const isMvp = !!mvp && mvp.score.voteCount > 0 && mvp.player.id === p.id;
+        const picked = editing && lineupPick === p.id;
         const matchStat = (state.currentMatch && state.currentMatch.stats && state.currentMatch.stats[p.id]) || { goals: 0, assists: 0 };
         const goals = Number(matchStat.goals || 0);
         const assists = Number(matchStat.assists || 0);
         const hasStat = goals > 0 || assists > 0;
         return `
-        <button onclick="openPlayerModal('${p.id}')" class="group relative flex flex-col items-center gap-1 p-1 rounded-xl hover:bg-white/10 transition-all duration-200 w-full max-w-[96px]">
+        <button onclick="onPitchTap('${p.id}')" data-pid="${p.id}" class="group relative flex flex-col items-center gap-1 p-1 rounded-xl transition-all duration-200 w-full max-w-[96px] ${picked ? 'bg-white/25 ring-2 ring-white' : 'hover:bg-white/10'}">
           <div class="relative w-12 h-12 md:w-14 md:h-14 flex items-center justify-center drop-shadow-[0_8px_12px_rgba(0,0,0,0.55)] group-hover:scale-110 group-hover:-translate-y-0.5 transition-transform duration-200">
             <svg viewBox="0 0 64 64" class="w-full h-full">
               <defs>
-                <linearGradient id="jersey-${p.id}" x1="0%" y1="0%" x2="0%" y2="100%">
+                <linearGradient id="jersey-${view}-${p.id}" x1="0%" y1="0%" x2="0%" y2="100%">
                   <stop offset="0%" style="stop-color:${fillPrimary}" />
                   <stop offset="100%" style="stop-color:${fillSecondary}" />
                 </linearGradient>
               </defs>
               <path d="M18 10 L25 8 C27 12 37 12 39 8 L46 10 L58 20 L50 28 L45 24 L45 55 L19 55 L19 24 L14 28 L6 20 Z"
-                fill="url(#jersey-${p.id})" stroke="${strokeColor}" stroke-width="2.2" stroke-linejoin="round" />
+                fill="url(#jersey-${view}-${p.id})" stroke="${strokeColor}" stroke-width="2.2" stroke-linejoin="round" />
               <path d="M25 8 C27 13 37 13 39 8" fill="none" stroke="${strokeColor}" stroke-width="2" opacity="0.85" />
             </svg>
             <span class="absolute inset-0 flex items-center justify-center pt-1 font-sport font-bold text-base md:text-lg tracking-tight" style="color:${textColor};">${p.number}</span>
-            ${isGKNow ? `<span class="absolute -top-0.5 -right-0.5 px-1.5 py-[1px] rounded-full bg-emerald-400 text-slate-950 text-[8.5px] font-extrabold shadow-md border border-slate-950">KL</span>` : ''}
+            ${ratingsOpen && rating.count ? `<span data-rating title="${rating.count} oyun ortalaması" class="absolute -top-1.5 -right-3 min-w-[28px] px-1 py-[1px] rounded-md text-center font-sans text-[11px] leading-[15px] font-extrabold shadow-md border border-slate-950/60" style="${ratingStyle(rating.avg)}">${rating.avg.toFixed(1)}</span>` : ''}
+            ${isMvp ? `<span title="Haftanın Oyuncusu" class="absolute -top-3 left-1/2 -translate-x-1/2 text-sm leading-none">👑</span>` : ''}
+            ${isGKNow ? `<span class="absolute -top-0.5 -left-1.5 px-1.5 py-[1px] rounded-full bg-emerald-400 text-slate-950 text-[8.5px] font-extrabold shadow-md border border-slate-950">KL</span>` : ''}
             ${hasStat ? `
               <span class="absolute -bottom-1 left-1/2 -translate-x-1/2 whitespace-nowrap px-1.5 py-[1px] rounded-full bg-slate-950/95 border border-emerald-400/70 text-[8.5px] font-extrabold text-emerald-300 shadow">
                 ${goals > 0 ? `⚽${goals}` : ''}${goals > 0 && assists > 0 ? ' ' : ''}${assists > 0 ? `🅰️${assists}` : ''}
@@ -1310,46 +1598,36 @@
           </div>
           <div class="bg-slate-950/90 backdrop-blur-sm border ${badgeRing} rounded-lg px-1.5 py-0.5 text-center w-full shadow-lg">
             <div class="text-[10px] font-bold text-white truncate leading-tight">${p.name}</div>
-            <div class="text-[8.5px] ${isGKNow ? 'text-emerald-300 font-bold' : 'text-slate-300/90'} truncate leading-tight">${isGKNow ? 'Kaleci' : p.position}</div>
+            <div class="text-[8.5px] ${isGKNow ? 'text-emerald-300 font-bold' : 'text-slate-300/90'} truncate leading-tight">${label}</div>
           </div>
         </button>`;
       };
 
-      // Group players into 1-3-2-1 lines: GK, DEF, MID, FWD
-      const gk = [];
-      const def = [];
-      const mid = [];
-      const fwd = [];
+      const emptyGoal = `
+        <button onclick="onEmptyGoalTap('${team}')" class="flex flex-col items-center justify-center gap-1 w-full max-w-[96px] min-h-[68px] rounded-xl border-2 border-dashed border-white/35 text-[10px] font-semibold text-white/75">
+          Kaleci<br/>seçilmedi
+        </button>`;
 
-      players.forEach(p => {
-        if (isPlayingGKThisMatch(p)) {
-          gk.push(p);
-        } else if (['Stoper', 'Sol Bek', 'Sağ Bek'].includes(p.position)) {
-          def.push(p);
-        } else if (p.position === 'Forvet') {
-          fwd.push(p);
-        } else {
-          mid.push(p);
-        }
-      });
-
-      // Keep defense ordered properly relative to attack direction:
-      // Lacivert (attacks right): Sol Bek (top) -> Stoper -> Sağ Bek (bottom)
-      // Sarı (attacks left): Sağ Bek (top) -> Stoper -> Sol Bek (bottom)
-      const defOrder = isLac
-        ? { 'Sol Bek': 0, 'Stoper': 1, 'Sağ Bek': 2 }
-        : { 'Sağ Bek': 0, 'Stoper': 1, 'Sol Bek': 2 };
-      def.sort((a, b) => (defOrder[a.position] ?? 1) - (defOrder[b.position] ?? 1));
-
-      // Desktop (Horizontal): Lacivert = GK->DEF->MID->FWD (Left to Right), Sari = FWD->MID->DEF->GK (Left to Right)
-      const lines = isLac ? [gk, def, mid, fwd] : [fwd, mid, def, gk];
-      const mobileLines = isLac ? [gk, def, mid, fwd] : [fwd, mid, def, gk];
+      // Sahadaki yön: masaüstünde A takımı sağa, B takımı sola; telefonda A aşağı, B yukarı hücum eder.
+      // Yerler takımın solundan sağına sıralı olduğu için bazı görünümlerde ters çevrilir.
+      const buildLines = (view) => {
+        const flip = view === 'd' ? !isLac : isLac;
+        const row = line => {
+          const cells = layout.slots.filter(x => x.line === line).map(x => buildCard(x.player, x.label, view));
+          return flip ? cells.reverse() : cells;
+        };
+        const rows = [
+          [layout.gk ? buildCard(layout.gk, 'Kaleci', view) : emptyGoal],
+          row('def'), row('mid'), row('fwd')
+        ].filter(cells => cells.length);
+        return isLac ? rows : rows.reverse();
+      };
 
       const desktopHtml = `
         <div class="hidden md:flex items-center justify-between gap-2 w-full h-full px-1">
-          ${lines.map(line => `
-            <div class="flex flex-col items-center justify-around gap-3 flex-1 min-h-[260px]">
-              ${line.map(buildCard).join('')}
+          ${buildLines('d').map(cells => `
+            <div class="flex flex-col items-center justify-around gap-3 flex-1 min-h-[300px]">
+              ${cells.join('')}
             </div>
           `).join('')}
         </div>
@@ -1357,15 +1635,188 @@
 
       const mobileHtml = `
         <div class="flex md:hidden flex-col items-stretch justify-between gap-2.5 w-full py-1">
-          ${mobileLines.map(line => `
+          ${buildLines('m').map(cells => `
             <div class="flex items-center justify-around gap-1.5 min-h-[68px]">
-              ${line.map(buildCard).join('')}
+              ${cells.join('')}
             </div>
           `).join('')}
         </div>
       `;
 
       return desktopHtml + mobileHtml;
+    }
+
+    /* --- WhatsApp görseli --- */
+    let shareFile = null;
+    let shareUrl = null;
+
+    async function buildShareCanvas() {
+      try {
+        await Promise.all(['700 40px Rajdhani', '600 24px Inter', '700 24px Inter', '800 24px Inter']
+          .map(f => document.fonts.load(f, 'ŞĞİışğ0123')));
+      } catch (e) {}
+      const m = state.currentMatch;
+      const W = 1080, H = 1860, TOP = 300, BOTTOM = 1700;
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const g = c.getContext('2d');
+      const sport = size => `700 ${size}px Rajdhani, sans-serif`;
+      const sans = (size, weight = 600) => `${weight} ${size}px Inter, sans-serif`;
+      const text = (str, x, y, font, color, align = 'center', maxW = 0) => {
+        g.font = font; g.fillStyle = color; g.textAlign = align; g.textBaseline = 'middle';
+        let out = String(str);
+        if (maxW && g.measureText(out).width > maxW) {
+          while (out.length > 1 && g.measureText(out + '…').width > maxW) out = out.slice(0, -1);
+          out += '…';
+        }
+        g.fillText(out, x, y);
+      };
+      const box = (x, y, w, h, r, fill, stroke, lw = 2) => {
+        g.beginPath();
+        g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+        g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+        if (fill) { g.fillStyle = fill; g.fill(); }
+        if (stroke) { g.strokeStyle = stroke; g.lineWidth = lw; g.stroke(); }
+      };
+
+      const open = areRatingsOpen(m);
+      const mvp = calculateMVP();
+      const layouts = { lacivert: getTeamLayout('lacivert'), sari: getTeamLayout('sari') };
+      const scored = Object.values(m.stats || {}).some(x => x.goals || x.assists);
+      const played = m.lacivertScore > 0 || m.sariScore > 0 || scored || getVoterCount(m) > 0;
+
+      // Başlık ve skor
+      g.fillStyle = '#020617'; g.fillRect(0, 0, W, H);
+      text('SOBİL HALI SAHA', W / 2, 56, sport(54), '#ffffff');
+      text([m.title, m.venue].filter(Boolean).join('  •  '), W / 2, 106, sans(25), '#cbd5e1', 'center', W - 100);
+      box(50, 150, 350, 110, 20, '#1e3a8a', '#60a5fa', 3);
+      box(W - 400, 150, 350, 110, 20, '#facc15', '#fef08a', 3);
+      text(getTeamName('lacivert'), 225, 207, sport(46), '#ffffff', 'center', 320);
+      text(getTeamName('sari'), W - 225, 207, sport(46), '#0f172a', 'center', 320);
+      text(played ? `${m.lacivertScore} - ${m.sariScore}` : 'VS', W / 2, 208, sport(played ? 92 : 72), '#ffffff', 'center', 260);
+
+      // Saha
+      const PH = BOTTOM - TOP, MID = (TOP + BOTTOM) / 2;
+      g.save();
+      box(30, TOP, W - 60, PH, 36, '#0f4a2b'); g.clip();
+      g.fillStyle = '#145c36';
+      for (let i = 1; i < 14; i += 2) g.fillRect(30, TOP + i * PH / 14, W - 60, PH / 14);
+      g.strokeStyle = 'rgba(255,255,255,0.32)'; g.lineWidth = 4;
+      g.strokeRect(50, TOP + 20, W - 100, PH - 40);
+      g.beginPath(); g.moveTo(50, MID); g.lineTo(W - 50, MID); g.stroke();
+      g.beginPath(); g.arc(W / 2, MID, 95, 0, Math.PI * 2); g.stroke();
+      g.strokeRect(W / 2 - 230, TOP + 20, 460, 120);
+      g.strokeRect(W / 2 - 230, BOTTOM - 140, 460, 120);
+      g.restore();
+
+      const drawPlayer = (p, x, y, team) => {
+        const lac = team === 'lacivert';
+        const S = 1.75, ox = x - 32 * S, oy = y - 62;
+        g.save();
+        g.translate(ox, oy); g.scale(S, S);
+        const shirt = new Path2D('M18 10 L25 8 C27 12 37 12 39 8 L46 10 L58 20 L50 28 L45 24 L45 55 L19 55 L19 24 L14 28 L6 20 Z');
+        const grad = g.createLinearGradient(0, 8, 0, 55);
+        grad.addColorStop(0, lac ? '#1e3a8a' : '#facc15');
+        grad.addColorStop(1, lac ? '#0f172a' : '#ca8a04');
+        g.fillStyle = grad; g.strokeStyle = lac ? '#60a5fa' : '#fef08a';
+        g.lineWidth = 2.2; g.lineJoin = 'round';
+        g.fill(shirt); g.stroke(shirt);
+        g.restore();
+        text(p.number, x, y - 4, sport(String(p.number).length > 2 ? 27 : 38), lac ? '#ffffff' : '#0f172a');
+        box(x - 104, y + 44, 208, 42, 12, 'rgba(2,6,23,0.92)', lac ? 'rgba(96,165,250,0.7)' : 'rgba(253,224,71,0.7)');
+        text(p.name, x, y + 66, sans(25, 700), '#ffffff', 'center', 190);
+
+        const st = (m.stats && m.stats[p.id]) || {};
+        const marks = [st.goals ? `⚽${st.goals}` : '', st.assists ? `🅰️${st.assists}` : ''].filter(Boolean).join(' ');
+        if (marks) {
+          g.font = sans(22, 800);
+          const w = g.measureText(marks).width + 24;
+          box(x - 46 - w, y - 32, w, 36, 18, 'rgba(2,6,23,0.92)', '#34d399');
+          text(marks, x - 46 - w / 2, y - 13, sans(22, 800), '#6ee7b7');
+        }
+        const r = getPlayerAvgRating(p.id);
+        if (open && r.count) {
+          const css = Object.fromEntries(ratingStyle(r.avg).split(';').map(x => x.split(':')));
+          box(x + 26, y - 62, 68, 42, 11, css.background, '#020617');
+          text(fmt1(r.avg), x + 60, y - 40, sans(27, 800), css.color);
+        }
+        if (open && mvp && mvp.player.id === p.id) text('👑', x, y - 66, sans(34), '#facc15');
+      };
+
+      // Telefondaki saha görünümüyle aynı yön: A takımı yukarıda
+      ['lacivert', 'sari'].forEach(team => {
+        const lac = team === 'lacivert';
+        const lay = layouts[team];
+        const rows = [
+          lay.gk ? [lay.gk] : [],
+          ...['def', 'mid', 'fwd'].map(line => lay.slots.filter(x => x.line === line).map(x => x.player))
+        ].filter((r, i) => i === 0 || r.length);
+        const from = lac ? TOP + 105 : BOTTOM - 115;
+        const to = lac ? MID - 115 : MID + 90;
+        rows.forEach((row, i) => {
+          const y = rows.length === 1 ? from : from + i * (to - from) / (rows.length - 1);
+          const cells = lac ? [...row].reverse() : row;
+          cells.forEach((p, k) => drawPlayer(p, 50 + (W - 100) * (k + 0.5) / cells.length, y, team));
+        });
+      });
+
+      // Alt bilgi
+      if (mvp && played) {
+        box(30, 1724, W - 60, 106, 24, '#1c1917', '#eab308', 3);
+        text('👑', 86, 1778, sans(44), '#facc15');
+        text('HAFTANIN OYUNCUSU', 130, 1754, sans(21, 700), '#facc15', 'left');
+        text(mvp.player.name, 130, 1796, sport(46), '#ffffff', 'left', 420);
+        const detail = [open && mvp.score.avg ? `Puan ${fmt1(mvp.score.avg)}` : '', mvp.score.goals ? `${mvp.score.goals} gol` : '', mvp.score.assists ? `${mvp.score.assists} asist` : ''];
+        text(detail.filter(Boolean).join('  •  '), W - 64, 1778, sans(28, 700), '#e2e8f0', 'right', 420);
+      } else {
+        text(played ? 'Oy vermeyi unutma!' : `Maç saati ${m.time || ''}`, W / 2, 1778, sans(32, 700), '#e2e8f0', 'center', W - 100);
+      }
+      return c;
+    }
+
+    async function openShareModal() {
+      const m = state.currentMatch;
+      try {
+        const canvas = await buildShareCanvas();
+        const blob = await new Promise((ok, no) => canvas.toBlob(b => b ? ok(b) : no(new Error('Görsel oluşmadı')), 'image/png'));
+        if (shareUrl) URL.revokeObjectURL(shareUrl);
+        shareUrl = URL.createObjectURL(blob);
+        shareFile = new File([blob], `sobil-${m.season}-sezon-${m.week}-mac.png`, { type: 'image/png' });
+      } catch (e) {
+        console.error('Görsel hatası:', e);
+        return showToast('Görsel hazırlanamadı.');
+      }
+      const canShare = !!(navigator.canShare && navigator.canShare({ files: [shareFile] }));
+      openModal(`
+        <div class="flex items-center justify-between mb-3">
+          <h3 class="font-bold text-lg text-white">Maç Görselini Paylaş</h3>
+          <button onclick="closeModal()" class="text-slate-400 hover:text-white"><i data-lucide="x" class="w-5 h-5"></i></button>
+        </div>
+        <img id="share-preview" src="${shareUrl}" alt="${m.title} dizilişi" class="w-auto max-h-[58vh] mx-auto rounded-xl border border-slate-700" />
+        <div class="flex items-center gap-2 mt-4">
+          ${canShare ? `
+            <button onclick="shareMatchImage()" class="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm transition">WhatsApp'ta Paylaş</button>
+          ` : ''}
+          <button onclick="downloadMatchImage()" class="${canShare ? 'px-4 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700' : 'flex-1 bg-emerald-600 hover:bg-emerald-500 text-white'} py-2.5 rounded-xl font-bold text-sm transition">İndir</button>
+        </div>
+        ${canShare ? '' : `<p class="text-[11px] text-slate-400 text-center mt-2">Resmi indirip WhatsApp'tan gönderebilirsin.</p>`}
+      `);
+    }
+
+    async function shareMatchImage() {
+      try {
+        await navigator.share({ files: [shareFile] });
+      } catch (e) {
+        if (e && e.name !== 'AbortError') downloadMatchImage();
+      }
+    }
+
+    function downloadMatchImage() {
+      const a = document.createElement('a');
+      a.href = shareUrl;
+      a.download = shareFile.name;
+      a.click();
+      showToast('Görsel indirildi!');
     }
 
     function updateScore(team, val) {
@@ -1379,8 +1830,8 @@
     function quickSwapTeam(playerId, newTeam) {
       const p = state.players.find(x => x.id === playerId);
       if (!p) return;
+      if (p.team !== newTeam) delete state.currentMatch.lineup[playerId];
       p.team = newTeam;
-      if (!state.currentMatch.teams) state.currentMatch.teams = {};
       state.currentMatch.teams[playerId] = newTeam;
       saveState();
       renderCurrentTab();
@@ -1392,6 +1843,8 @@
         p.team = 'none';
         state.currentMatch.teams[p.id] = 'none';
       });
+      state.currentMatch.lineup = {};
+      resetLineupEdit();
       saveState();
       renderCurrentTab();
       showToast('Tüm oyuncular havuza alındı!');
@@ -1402,6 +1855,10 @@
       const lacivert = state.players.filter(p => p.team === 'lacivert');
       const sari = state.players.filter(p => p.team === 'sari');
       const mvp = calculateMVP();
+      const squadIds = [...lacivert, ...sari].map(p => p.id);
+      const voterCount = getVoterCount(m);
+      const votesHidden = isVotingHidden(m);
+      const formationLabel = team => { const f = getTeamLayout(team).formation; return f ? `• ${f} ` : ''; };
 
       const html = `
         <!-- Match Scoreboard Card -->
@@ -1481,7 +1938,7 @@
                   Ort. Puan: <b class="text-white">${mvp.score.avg}</b> • Gol: <b class="text-emerald-400">${mvp.score.goals}</b> • Asist: <b class="text-sky-400">${mvp.score.assists}</b>
                 </p>
               ` : `
-                <h3 class="font-bold text-lg text-slate-200">Henüz puanlama yapılmadı</h3>
+                <h3 class="font-bold text-lg text-slate-200">${votesHidden ? `Oylama sürüyor: ${voterCount}/${MIN_VOTERS}` : 'Henüz puanlama yapılmadı'}</h3>
                 <p class="text-xs text-slate-400 mt-0.5">Formül: Ort. Puan + (Gol × 0.5) + (Asist × 0.3)</p>
               `}
             </div>
@@ -1500,11 +1957,30 @@
 
         <!-- Visual Football Pitch -->
         <div class="space-y-3">
-          <div class="flex items-center justify-between">
-            <h2 class="font-bold text-lg flex items-center gap-2">
-              <i data-lucide="compass" class="w-5 h-5 text-emerald-400"></i> Saha Dizilişi
-            </h2>
-            <span class="text-xs text-slate-400">Oyuncuya tıklayarak takım değiştir veya düzenle</span>
+          <div class="flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <h2 class="font-bold text-lg flex items-center gap-2">
+                <i data-lucide="compass" class="w-5 h-5 text-emerald-400 shrink-0"></i> Saha Dizilişi
+              </h2>
+              <p class="text-xs text-slate-400">${
+                isAdmin && lineupEdit ? 'Aynı takımdan iki oyuncuya sırayla dokun, yerleri değişsin.'
+                : votesHidden ? `Puanlar ${MIN_VOTERS} kişi oy verince açılacak (şu an ${voterCount})`
+                : voterCount ? `Maç puanları: ${squadIds.length} oyuncudan ${voterCount} kişi oy verdi`
+                : `${MIN_VOTERS} kişi oy verince maç puanları formaların üstünde görünür.`
+              }</p>
+            </div>
+            <div class="flex flex-wrap items-center justify-end gap-2 shrink-0">
+            ${squadIds.length && !(isAdmin && lineupEdit) ? `
+              <button onclick="openShareModal()" class="px-3 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1.5 transition">
+                <i data-lucide="share-2" class="w-3.5 h-3.5"></i> Paylaş
+              </button>
+            ` : ''}
+            ${isAdmin && squadIds.length ? `
+              <button onclick="toggleLineupEdit()" class="shrink-0 px-3 py-2 rounded-xl text-xs font-bold border transition ${lineupEdit ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'}">
+                ${lineupEdit ? 'Bitti' : 'Dizilişi Düzenle'}
+              </button>
+            ` : ''}
+            </div>
           </div>
 
           <div class="pitch-bg relative rounded-3xl border-[3px] border-white/35 overflow-hidden p-4 md:p-7 min-h-[580px] md:min-h-[460px] flex flex-col md:flex-row items-stretch justify-between gap-4">
@@ -1537,7 +2013,7 @@
             <div class="relative z-10 flex-1 flex flex-col justify-between">
               <div class="text-center md:text-left mb-2">
                 <span class="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-blue-950/90 border border-blue-400/50 text-blue-100 text-xs font-bold tracking-wider shadow-lg backdrop-blur-sm">
-                  <span class="w-2 h-2 rounded-full bg-blue-400"></span> ${getTeamName('lacivert')} • 3-2-1 (${lacivert.length})
+                  <span class="w-2 h-2 rounded-full bg-blue-400"></span> ${getTeamName('lacivert')} ${formationLabel('lacivert')}(${lacivert.length})
                 </span>
               </div>
               <div class="flex items-center justify-center flex-1 py-2">
@@ -1556,7 +2032,7 @@
             <div class="relative z-10 flex-1 flex flex-col justify-between">
               <div class="text-center md:text-right mb-2">
                 <span class="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-yellow-400/95 border border-yellow-100 text-slate-950 text-xs font-bold tracking-wider shadow-lg backdrop-blur-sm">
-                  <span class="w-2 h-2 rounded-full bg-slate-950"></span> ${getTeamName('sari')} • 3-2-1 (${sari.length})
+                  <span class="w-2 h-2 rounded-full bg-slate-950"></span> ${getTeamName('sari')} ${formationLabel('sari')}(${sari.length})
                 </span>
               </div>
               <div class="flex items-center justify-center flex-1 py-2">
@@ -1692,7 +2168,7 @@
                     <span class="w-8 h-8 rounded-lg font-sport font-bold text-sm flex items-center justify-center shrink-0 ${p.team==='lacivert'?'bg-blue-900 text-blue-100':'bg-yellow-400 text-slate-950'}">${p.number}</span>
                     <div class="min-w-0">
                       <div class="text-sm font-bold text-white truncate">${p.name}</div>
-                      <div class="text-[11px] text-slate-400">Ort: <b class="text-yellow-400">${avg || '-'}</b> (${count} oy)</div>
+                      <div class="text-[11px] text-slate-400">Ort: <b class="text-yellow-400">${areRatingsOpen(m) ? (avg || '-') : count ? 'gizli' : '-'}</b> (${count} oy)</div>
                     </div>
                   </div>
                   <div class="flex items-center gap-2 shrink-0">
@@ -1894,16 +2370,12 @@
      * 7. TAB 5: ARCHIVE & SEASON LEADERBOARDS
      *************************************************************************/
     function calcMVPForMatch(match) {
+      if (isVotingHidden(match)) return null;
       let best = null;
       state.players.forEach(p => {
-        const team = (match.teams && match.teams[p.id]) || p.team;
+        const team = match.teams && match.teams[p.id];
         if (team !== 'lacivert' && team !== 'sari') return;
-        let sum = 0, count = 0;
-        Object.keys(match.votes || {}).forEach(voterId => {
-          const val = match.votes[voterId][p.id];
-          if (typeof val === 'number' && val >= 1 && val <= 10) { sum += val; count++; }
-        });
-        const avg = count ? +(sum / count).toFixed(2) : 0;
+        const { avg } = getMatchAvgRating(match, p.id);
         const st = (match.stats && match.stats[p.id]) || { goals: 0, assists: 0 };
         const total = +(avg + (st.goals * 0.5) + (st.assists * 0.3)).toFixed(2);
         if (total > 0 && (!best || total > best.total)) {
@@ -1911,6 +2383,148 @@
         }
       });
       return best;
+    }
+
+    /* --- Sezon puan tablosu ve form grafiği --- */
+    function getRatedMatches(season) {
+      return state.matches
+        .filter(m => m.season === season && areRatingsOpen(m))
+        .sort((a, b) => a.week - b.week);
+    }
+
+    function fmt1(n) { return n.toFixed(1); }
+
+    // Her maçın ortalaması eşit sayılır; az oy alan maç geri planda kalmaz
+    function getSeasonRatings(season) {
+      const rated = getRatedMatches(season);
+      const minGames = Math.ceil(rated.length / 3);
+      const rows = state.players.map(p => {
+        const games = rated
+          .map(m => ({ match: m, ...getMatchAvgRating(m, p.id) }))
+          .filter(g => g.count > 0);
+        const avg = games.length ? games.reduce((a, g) => a + g.avg, 0) / games.length : 0;
+        return { player: p, games, avg, ranked: games.length >= minGames };
+      }).filter(r => r.games.length);
+      rows.sort((a, b) => (b.ranked - a.ranked) || (b.avg - a.avg) || (b.games.length - a.games.length));
+      return { rows, rated, minGames };
+    }
+
+    function renderSeasonRatings(season) {
+      const { rows, rated, minGames } = getSeasonRatings(season);
+      const title = `
+        <h3 class="font-bold text-base text-white flex items-center gap-2">
+          <i data-lucide="trending-up" class="w-4 h-4 text-yellow-400"></i> ${season}. Sezon Puan Tablosu
+        </h3>`;
+      if (!rows.length) {
+        return `<div class="rounded-2xl bg-slate-900/90 border border-slate-800 p-4 space-y-1">${title}
+          <p class="text-xs text-slate-400">Bu sezon henüz puanları açılmış maç yok. Bir maça ${MIN_VOTERS} kişi oy verince tablo burada oluşur.</p></div>`;
+      }
+      return `
+        <div class="rounded-2xl bg-slate-900/90 border border-slate-800 p-4 space-y-3">
+          <div>${title}
+            <p class="text-xs text-slate-400 mt-1">${rated.length} puanlanmış maç. Grafiği görmek için oyuncuya dokun.${
+              minGames > 1 ? ` Sıralamaya girmek için en az ${minGames} maç gerekir.` : ''}</p>
+          </div>
+          <div class="divide-y divide-slate-800/70">
+            ${rows.map((r, i) => `
+              <button onclick="openFormModal('${r.player.id}', ${season})" data-season-row="${r.player.id}" class="w-full flex items-center gap-2.5 py-2 text-left hover:bg-slate-800/50 rounded-lg transition">
+                <span class="w-6 text-center font-sport font-bold text-sm text-slate-400 shrink-0">${r.ranked ? i + 1 : '–'}</span>
+                <span class="flex-1 min-w-0">
+                  <span class="block text-sm font-semibold text-slate-100 truncate">${r.player.name}</span>
+                  <span class="block text-[11px] text-slate-400">${r.games.length} maç</span>
+                </span>
+                <span class="flex items-center gap-1 shrink-0" title="Son maçlar (eskiden yeniye)">
+                  ${r.games.slice(-4).map(g => `<span class="w-7 py-0.5 rounded text-center text-[10.5px] font-bold" style="${ratingStyle(g.avg)}">${fmt1(g.avg)}</span>`).join('')}
+                </span>
+                <span class="w-12 text-right font-sport font-bold text-xl text-white shrink-0">${r.avg.toFixed(2)}</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>`;
+    }
+
+    // Tek oyuncunun hafta hafta puanı. Oynamadığı haftada çizgi kopar.
+    function buildFormChart(playerId, rated) {
+      const W = 340, H = 170, L = 24, R = 18, T = 20, B = 24;
+      const pts = rated.map((m, i) => {
+        const r = getMatchAvgRating(m, playerId);
+        return { week: m.week, avg: r.count ? r.avg : null, x: rated.length === 1 ? (L + W - R) / 2 : L + 8 + i * (W - R - L - 16) / (rated.length - 1) };
+      });
+      const vals = pts.filter(p => p.avg !== null).map(p => p.avg);
+      const lo = Math.min(4, Math.floor(Math.min(...vals)));
+      const y = v => T + (10 - v) * (H - T - B) / (10 - lo);
+      const grid = [4, 6, 8, 10].filter(v => v >= lo);
+      if (lo < 4) grid.unshift(lo);
+      let path = '', pen = false;
+      pts.forEach(p => {
+        if (p.avg === null) { pen = false; return; }
+        path += `${pen ? 'L' : 'M'}${p.x.toFixed(1)} ${y(p.avg).toFixed(1)} `;
+        pen = true;
+      });
+      const played = pts.filter(p => p.avg !== null);
+      const max = Math.max(...vals), min = Math.min(...vals);
+      const labelled = played.length <= 7 ? played : [
+        played.find(p => p.avg === max), played.find(p => p.avg === min), played[played.length - 1]
+      ];
+      const weekStep = Math.ceil(pts.length / 9);
+      return `
+        <svg viewBox="0 0 ${W} ${H}" class="w-full" role="img" aria-label="Hafta hafta maç puanı">
+          ${grid.map(v => `
+            <line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="#334155" stroke-width="1" />
+            <text x="${L - 6}" y="${y(v) + 3.5}" text-anchor="end" font-size="10" fill="#94a3b8">${v}</text>`).join('')}
+          <path d="${path}" fill="none" stroke="#eab308" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+          ${played.map(p => `
+            <g><title>${p.week}. Maç: ${fmt1(p.avg)}</title>
+              <circle cx="${p.x}" cy="${y(p.avg)}" r="12" fill="transparent" />
+              <circle cx="${p.x}" cy="${y(p.avg)}" r="4.5" fill="#eab308" stroke="#020617" stroke-width="2" />
+            </g>`).join('')}
+          ${[...new Set(labelled)].map(p => `<text x="${p.x}" y="${y(p.avg) - 9}" text-anchor="middle" font-size="11" font-weight="700" fill="#f8fafc">${fmt1(p.avg)}</text>`).join('')}
+          ${pts.map((p, i) => (pts.length - 1 - i) % weekStep === 0 ? `<text x="${p.x}" y="${H - 7}" text-anchor="middle" font-size="10" fill="#94a3b8">${p.week}</text>` : '').join('')}
+        </svg>`;
+    }
+
+    function openFormModal(playerId, season) {
+      const p = state.players.find(x => x.id === playerId);
+      const { rows, rated } = getSeasonRatings(season);
+      const row = rows.find(r => r.player.id === playerId);
+      if (!p || !row) return;
+      const best = row.games.reduce((a, g) => g.avg > a.avg ? g : a);
+      const box = (label, value) => `
+        <div class="rounded-xl bg-slate-950/70 border border-slate-800 p-2.5 text-center">
+          <div class="font-sport font-bold text-2xl text-white leading-tight">${value}</div>
+          <div class="text-[11px] text-slate-400">${label}</div>
+        </div>`;
+      openModal(`
+        <div class="flex items-center justify-between mb-4">
+          <div>
+            <h3 class="font-bold text-lg text-white">${p.name} <span class="text-slate-400 text-sm">#${p.number}</span></h3>
+            <p class="text-xs text-slate-400">${season}. Sezon form grafiği</p>
+          </div>
+          <button onclick="closeModal()" class="text-slate-400 hover:text-white"><i data-lucide="x" class="w-5 h-5"></i></button>
+        </div>
+        <div class="grid grid-cols-3 gap-2 mb-4">
+          ${box('Sezon ortalaması', row.avg.toFixed(2))}
+          ${box('Puanlanan maç', row.games.length)}
+          ${box(`En iyi (${best.match.week}. maç)`, fmt1(best.avg))}
+        </div>
+        <div class="rounded-xl bg-slate-950/70 border border-slate-800 p-2">
+          ${buildFormChart(playerId, rated)}
+          <p class="text-center text-[11px] text-slate-400 pb-1">Maç haftası</p>
+        </div>
+        <div class="mt-3 divide-y divide-slate-800/70 text-xs">
+          ${[...row.games].reverse().map(g => {
+            const st = (g.match.stats && g.match.stats[playerId]) || {};
+            return `
+              <div class="flex items-center justify-between gap-2 py-2">
+                <span class="text-slate-200 font-semibold">${g.match.week}. Maç <span class="text-slate-500 font-normal">${g.count} oy</span></span>
+                <span class="flex items-center gap-3 text-slate-300">
+                  ${st.goals ? `<span>${st.goals} gol</span>` : ''}${st.assists ? `<span>${st.assists} asist</span>` : ''}
+                  <span class="w-9 py-0.5 rounded text-center font-bold" style="${ratingStyle(g.avg)}">${fmt1(g.avg)}</span>
+                </span>
+              </div>`;
+          }).join('')}
+        </div>
+      `);
     }
 
     function renderArchiveTab() {
@@ -1934,7 +2548,7 @@
           agg[pid].matches += 1;
         });
         state.players.forEach(p => {
-          const status = (m.attendance && m.attendance[p.id]) || 'yes';
+          const status = (m.attendance && m.attendance[p.id]) || 'no';
           if (status === 'yes') attAgg[p.id].attended += 1;
         });
       });
@@ -1973,7 +2587,7 @@
           ${seasonMatches.map(m => {
             const mvp = calcMVPForMatch(m);
             const isSelected = m.id === state.selectedMatchId;
-            const voteCount = Object.keys(m.votes || {}).length;
+            const voteCount = getVoterCount(m);
             return `
               <div class="rounded-2xl bg-slate-900/90 border ${isSelected ? 'border-emerald-500/70' : 'border-slate-800'} p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
@@ -1983,7 +2597,7 @@
                     ${isSelected ? `<span class="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">Aktif</span>` : ''}
                   </div>
                   <p class="text-xs text-slate-400 mt-1">
-                    ${m.date || ''} • ${voteCount} oy verildi ${mvp ? `• MVP: <b class="text-yellow-400">${mvp.name} (${mvp.total})</b>` : ''}
+                    ${m.date || ''} • ${voteCount} kişi oy verdi ${mvp ? `• MVP: <b class="text-yellow-400">${mvp.name} (${mvp.total})</b>` : ''}
                   </p>
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
@@ -2002,6 +2616,8 @@
             `;
           }).join('')}
         </div>
+
+        ${renderSeasonRatings(activeSeason)}
 
         <!-- Season Leaderboards & Attendance Stats -->
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -2091,22 +2707,11 @@
       const deleted = state.matches[idx];
       state.matches.splice(idx, 1);
 
-      const remainingSeasons = [...new Set(state.matches.map(m => m.season))].sort((a, b) => a - b);
-      state.seasons = remainingSeasons.length ? remainingSeasons : [12];
-
-      if (state.selectedMatchId === matchId) {
-        const sameSeasonMatches = state.matches
-          .filter(m => m.season === deleted.season)
-          .sort((a, b) => b.week - a.week);
-        const nextMatch = sameSeasonMatches[0] || state.matches[0];
-        state.selectedSeason = nextMatch.season;
-        state.selectedMatchId = nextMatch.id;
-        state.currentMatch = nextMatch;
-        state.players.forEach(p => {
-          p.team = nextMatch.teams[p.id] || p.team || 'none';
-          p.attendance = nextMatch.attendance[p.id] || 'yes';
-        });
-      }
+      const sameSeason = state.matches
+        .filter(m => m.season === deleted.season)
+        .sort((a, b) => b.week - a.week);
+      resetLineupEdit();
+      setViewMatch(state.selectedMatchId === matchId ? (sameSeason[0] || state.matches[0]).id : state.selectedMatchId);
 
       saveState();
       closeModal();
@@ -2353,10 +2958,11 @@
         const idx = state.players.findIndex(x => x.id === id);
         if (idx !== -1) state.players[idx] = { ...state.players[idx], ...obj };
       }
-      if (!state.currentMatch.teams) state.currentMatch.teams = {};
+      if (state.currentMatch.teams[id] !== obj.team) delete state.currentMatch.lineup[id];
       state.currentMatch.teams[id] = obj.team;
       if (!state.currentMatch.attendance) state.currentMatch.attendance = {};
       if (!state.currentMatch.attendance[id]) state.currentMatch.attendance[id] = 'yes';
+      bindCurrentMatch(state);
 
       saveState();
       closeModal();
@@ -2365,6 +2971,9 @@
     }
 
     function deletePlayer(id) {
+      const p = state.players.find(x => x.id === id);
+      if (!p || !confirm(`${p.name} silinsin mi? Geçmiş haftaların dizilişinden ve istatistiklerinden de kalkar.`)) return;
+      state.deletedPlayers[id] = true;
       state.players = state.players.filter(p => p.id !== id);
       saveState();
       closeModal();
@@ -2441,7 +3050,8 @@
         try {
           const parsed = JSON.parse(ev.target.result);
           if (parsed.players && parsed.currentMatch) {
-            state = parsed;
+            viewMatchId = null;
+            state = ensureMultiWeekAndPlayersSynced(parsed);
             saveState();
             closeModal();
             renderCurrentTab();
@@ -2457,16 +3067,11 @@
     }
 
     async function resetAllData() {
-      try {
-        localStorage.removeItem(STORAGE_KEY);
-      } catch (e) {}
-      state = getDefaultState();
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      } catch (e) {}
-      if (typeof window.pushStateToCloud === 'function') {
-        await window.pushStateToCloud(state);
-      }
+      if (!confirm('Tüm maçlar, puanlar ve istatistikler HERKES için silinecek. Emin misin?')) return;
+      viewMatchId = null;
+      resetLineupEdit();
+      state = ensureMultiWeekAndPlayersSynced(getDefaultState());
+      saveState();
       closeModal();
       renderCurrentTab();
       showToast('Tüm veriler sıfırlandı! 16. Maç boş sahayla açıldı.');
